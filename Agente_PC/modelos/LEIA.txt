@@ -1,0 +1,2 @@
+Baixe https://alphacephei.com/vosk/models/vosk-model-small-pt-0.3.zip
+Extraia a pasta vosk-model-small-pt-0.3 aqui. Nao deixe o ZIP como unico arquivo.
