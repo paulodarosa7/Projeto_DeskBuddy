@@ -51,12 +51,50 @@ COMANDOS = {
 LUGARES_AMBIENTE = {"quarto", "sala", "casa", "ambiente", "aqui", "daqui", "agora", "esta", "fazendo"}
 
 
+def _comando_pomodoro(palavras: set[str]) -> str | None:
+    """Pomodoro por palavras soltas: aceita variacoes como 'inicia o pomodoro' ou 'pausa o timer'."""
+    if not palavras & {"pomodoro", "timer"} or "nao" in palavras:  # "nao cancelar pomodoro" nao aciona nada
+        return None
+    if palavras & {"pausar", "pausa", "pausado"}:
+        return "pausar"
+    if palavras & {"continuar", "continua", "retomar", "retoma"}:
+        return "continuar"
+    if palavras & {"cancelar", "cancela"}:
+        return "cancelar"
+    if palavras & {"iniciar", "inicia", "inicie", "comecar", "comeca", "ligar", "liga"}:
+        return "pomodoro"
+    return None
+
+
+def _pergunta_email(palavras: set[str]) -> bool:
+    """Resumo de e-mails nao lidos: 'tem email novo', 'resumo do gmail'. Nao aciona para enviar/responder."""
+    if palavras & {"enviar", "envia", "envie", "mandar", "manda", "mande", "escreva", "escrever", "responder", "responde"}:
+        return False
+    return bool(palavras & {"email", "emails", "e-mail", "e-mails", "mail", "mails", "gmail", "correio"})
+
+
+def _pergunta_pc(palavras: set[str]) -> bool:
+    """Pergunta sobre o computador: 'computador'/'pc' com verbo de estado, ou processador/memoria com 'uso'/'qual'."""
+    if "nao" in palavras:
+        return False
+    if palavras & {"computador", "pc"} and palavras & {"como", "qual", "mostrar", "mostra", "saude", "uso", "esta"}:
+        return True
+    return bool(palavras & {"processador", "cpu", "memoria", "ram"}) and bool(palavras & {"uso", "qual", "como", "mostrar", "mostra"})
+
+
 def interpretar(texto: str) -> str | None:
     frase = normalizar(texto)
     for comando, frases in COMANDOS.items():
         if frase in frases:
             return comando
     palavras = set(frase.split())
+    comando_pomodoro = _comando_pomodoro(palavras)
+    if comando_pomodoro:
+        return comando_pomodoro  # "inicia o pomodoro", "pausa o pomodoro", "cancela o timer"...
+    if _pergunta_pc(palavras):
+        return "pc"  # "como esta o pc", "qual o uso da memoria"
+    if _pergunta_email(palavras):
+        return "email"  # "tem email novo?" -> resumo via Gmail
     if palavras & {"temperatura", "umidade"} and palavras & LUGARES_AMBIENTE:
         return "ambiente"  # "coloque a temperatura do quarto"
     return None

@@ -19,8 +19,8 @@
 // Preencha SOMENTE no seu computador. Nunca publique este arquivo com senhas.
 // SSID vazio desativa a rede: olhos, bips e timer continuam pela Serial.
 // Use uma rede pessoal de 2,4 GHz; esta etapa nao trata Wi-Fi corporativo/EAP.
-constexpr char WIFI_SSID[] = "CERTTO-8ACAC";
-constexpr char WIFI_PASSWORD[] = "cdrw4305";
+constexpr char WIFI_SSID[] = "";  // preencha localmente
+constexpr char WIFI_PASSWORD[] = "";  // preencha localmente
 
 constexpr uint32_t FOCO_MS = 25UL * 60UL * 1000UL;
 constexpr uint32_t DESCANSO_MS = 5UL * 60UL * 1000UL;
@@ -168,6 +168,7 @@ uint32_t ultimoAvisoErro = 0;
 // caso o modulo nao consiga reproduzir alturas diferentes.
 struct PassoSom { uint16_t frequencia; uint16_t duracaoMs; };
 void iniciarFala(const PassoSom* passos, size_t quantidade);
+bool podeTocarFalante();  // definida depois das variaveis de captura
 
 const PassoSom FALA_OI[] = {
   {1000, 100}, {0, 100}, {1400, 150}
@@ -215,14 +216,31 @@ void aplicarPasso(uint32_t agora) {
   inicioPasso = agora;
 }
 
+// Bipes pelo MAX98357A (mesmo alto-falante da voz), porque o piezo do D4 nao esta mais ligado.
+// Bloqueia enquanto toca (~1 s). Nao toca durante captura de microfone ou fala do Claude.
 void iniciarFala(const PassoSom* passos, size_t quantidade) {
   if (!somHabilitado || quantidade == 0) return;
-  // O evento mais recente substitui a fala anterior, sem acumular fila.
-  falaAtual = passos;
-  quantidadePassos = quantidade;
-  indicePasso = 0;
-  falaEmAndamento = true;
-  aplicarPasso(millis());
+  if (!podeTocarFalante()) return;
+  falante.setPins(PIN_AMP_BCLK, PIN_AMP_LRC, PIN_AMP_DIN, -1);
+  if (!falante.begin(I2S_MODE_STD, 16000, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) return;
+  int16_t bloco[160];
+  uint32_t amostra = 0;
+  for (size_t p = 0; p < quantidade; p++) {
+    const uint32_t total = static_cast<uint32_t>(passos[p].duracaoMs) * 16; // 16 kHz: 16 amostras por ms
+    const uint32_t freq = passos[p].frequencia;
+    for (uint32_t i = 0; i < total; i += 160) {
+      for (uint32_t k = 0; k < 160; k++) {
+        int16_t valor = 0;
+        if (freq > 0 && i + k < total) {
+          valor = (((amostra + k) * freq * 2 / 16000) % 2) ? 6000 : -6000; // onda quadrada
+        }
+        bloco[k] = valor;
+      }
+      falante.write(reinterpret_cast<const uint8_t*>(bloco), sizeof(bloco));
+      amostra += 160;
+    }
+  }
+  falante.end();
 }
 
 void atualizarFala(uint32_t agora) {
@@ -416,9 +434,10 @@ const char PAGINA_PAINEL[] PROGMEM = "\n"
 "<p id=\"pc-temp\">Temperatura da CPU: —</p>\n"
 "<h2 class=\"gap\">Ambiente · DHT22</h2><p id=\"ambient-temp\">Temperatura: —</p><p id=\"ambient-hum\">Umidade: —</p>\n"
 "<div class=\"buttons\"><button data-cmd=\"ambiente\" disabled>Mostrar no OLED</button></div>\n"
-"<form id=\"pergunta-form\"><label for=\"pergunta\">Pergunte ao Buddy</label>\n"
-"<input id=\"pergunta\" maxlength=\"75\" placeholder=\"Qual a saúde do meu computador?\">\n"
-"<button id=\"enviar-pergunta\" type=\"submit\" disabled>Perguntar</button></form>\n"
+"<form id=\"pergunta-form\"><label for=\"pergunta\">Fale ou digite para o Buddy</label>\n"
+"<input id=\"pergunta\" maxlength=\"100\" placeholder=\"Ex.: que horas são? tem email novo?\">\n"
+"<div class=\"buttons\"><button id=\"enviar-pergunta\" type=\"submit\" disabled>Enviar</button><button type=\"button\" data-cmd=\"voz\" disabled>Ativar microfone</button></div></form>\n"
+"<div class=\"buttons gap\"><button type=\"button\" data-texto=\"que horas sao\" disabled>Hora</button><button type=\"button\" data-texto=\"que dia e hoje\" disabled>Data</button><button type=\"button\" data-texto=\"tem email novo\" disabled>Gmail</button><button type=\"button\" data-texto=\"abrir o navegador\" disabled>Abrir navegador</button><button type=\"button\" data-texto=\"como esta meu computador\" disabled>Saúde do PC</button></div>\n"
 "<p id=\"resposta-pergunta\" role=\"status\"></p>\n"
 "<p class=\"small gap\">Dados enviados pelo agente no PC a cada 2 segundos. Não são os recursos do ESP32.</p>\n"
 "</section></div>\n"
@@ -427,6 +446,7 @@ const char PAGINA_PAINEL[] PROGMEM = "\n"
 "'use strict';\n"
 "const el = id => document.getElementById(id);\n"
 "const buttons = Array.from(document.querySelectorAll('[data-cmd]'));\n"
+"const textoButtons = Array.from(document.querySelectorAll('[data-texto]'));\n"
 "let token = '';\n"
 "try { token = sessionStorage.getItem('buddy.token') || ''; } catch (_) {}\n"
 "let state = null, busy = false, reading = false, online = false;\n"
@@ -434,6 +454,7 @@ const char PAGINA_PAINEL[] PROGMEM = "\n"
 "function controls() {\n"
 "  el('enviar-pergunta').disabled = !online || busy;\n"
 "  buttons.forEach(b => b.disabled = !online || busy);\n"
+"  textoButtons.forEach(b => b.disabled = !online || busy);\n"
 "  if (!online || !state) return;\n"
 "  el('start').disabled = busy || state.active;\n"
 "  el('test').disabled = busy || state.active;\n"
@@ -519,26 +540,25 @@ const char PAGINA_PAINEL[] PROGMEM = "\n"
 "  if (online) { el('token').value = ''; el('message').textContent = 'Conectado! Escolha o teste rápido para começar.'; }\n"
 "});\n"
 "el('forget').addEventListener('click', forget);\n"
-"el('pergunta-form').addEventListener('submit', async event => {\n"
+"el('pergunta-form').addEventListener('submit', event => {\n"
 "  event.preventDefault();\n"
-"  const texto = el('pergunta').value.trim().toLowerCase();\n"
+"  enviarTexto(el('pergunta').value);\n"
+"});\n"
+"textoButtons.forEach(button => button.addEventListener('click', () => enviarTexto(button.dataset.texto)));\n"
+"async function enviarTexto(texto) {\n"
+"  texto = (texto || '').trim();\n"
 "  if (!texto || !online || busy) return;\n"
-"  // Intencoes permitidas: cumprimento, PC e ambiente.\n"
-"  const normal = texto.normalize('NFD').replace(/[\\u0300-\\u036f]/g,'')\n"
-"    .replace(/^buddy[, ]+/, '').replace(/[?!.]+$/, '').trim().replace(/\\s+/g,' ');\n"
-"  const oi = /^oi(?:[, ]+buddy)?$/.test(normal);\n"
-"  const ambiente = /^(?:(?:como esta|qual (?:e )?) (?:a )?(?:temperatura(?: ambiente)?|umidade)|temperatura|umidade|ambiente|temp|esta calor aqui)$/.test(normal);\n"
-"  if (!oi && !ambiente && !/^(?:qual (?:e )?a saude do meu computador|saude|pc)$/.test(normal)) {\n"
-"    el('resposta-pergunta').textContent = 'Tente: Como está a temperatura? ou Qual a saúde do meu computador?'; return;\n"
-"  }\n"
 "  busy = true; controls();\n"
+"  el('resposta-pergunta').textContent = 'Enviando...';\n"
 "  try {\n"
-"    const result = await api('/api/command', oi ? 'oi' : ambiente ? 'ambiente' : 'pc');\n"
+"    const response = await fetch('/api/texto', {method:'POST', headers:{'X-Buddy-Token':token, 'Content-Type':'application/x-www-form-urlencoded'}, cache:'no-store', credentials:'omit', body:new URLSearchParams({texto:texto}).toString()});\n"
+"    if (response.status === 401) { forget(); throw new Error('Chave inválida. Confira a chave atual na Serial.'); }\n"
+"    const result = await response.json();\n"
+"    if (!response.ok) throw new Error(result.message || 'O Buddy não aceitou o texto.');\n"
 "    el('resposta-pergunta').textContent = result.message;\n"
-"    render(await api('/api/status'));\n"
 "  } catch (err) { el('resposta-pergunta').textContent = err.message; }\n"
 "  finally { busy = false; controls(); }\n"
-"});\n"
+"}\n"
 "buttons.forEach(button => button.addEventListener('click', async () => {\n"
 "  const cmd = button.dataset.cmd;\n"
 "  if (busy || !online || (cmd === 'cancelar' && !confirm('Cancelar o ciclo atual?'))) return;\n"
@@ -650,6 +670,7 @@ unsigned blocosAlvo = TOTAL_BLOCOS;
 constexpr unsigned DESCARTAR_BLOCOS = 8; // estabilizacao inicial (~160 ms); o filtro de DC roda durante o descarte
 constexpr int GANHO_MIC_SHIFT = 13; // ganho de 8x (era 16x, que saturava com o microfone perto do alto-falante); aumente o shift para reduzir mais
 bool capturandoMic = false, testeMic = false, aguardandoVoz = false;
+bool podeTocarFalante() { return !capturandoMic && !aguardandoVoz && !falandoAudio; }
 bool agenteVozVisto = false, mostrandoNivelMic = false, mostrandoAvisoVoz = false;
 uint32_t ultimoAgenteVoz = 0, inicioEsperaVoz = 0, inicioNivelMic = 0, inicioAvisoVoz = 0;
 bool mostrandoResposta = false; // resposta do Claude enviada pelo agente (linha vozresp)
@@ -1100,6 +1121,9 @@ void lerComandos() {
             telaSuja = true;
             Serial.println(textoResposta);
           }
+        } else if (!strcmp(linha, "vozfim")) {
+          // Silencio ou nada entendido na conversa: encerra a captura sem expressao de erro.
+          if (aguardandoVoz) { aguardandoVoz = false; telaSuja = true; marcarInteracao(millis()); }
         } else if (!strncmp(linha, "vozcmd ", 7)) {
           // Apenas resposta a uma captura iniciada nesta placa; lista fechada.
           if (aguardandoVoz) {
@@ -1202,7 +1226,7 @@ void responderComandoHTTP() {
   if (perguntaAmbiente(comando)) comando = "ambiente";
   const char* permitidos[] = {
     "pomodoro", "teste", "pausar", "continuar", "cancelar",
-    "n", "f", "s", "t", "oi", "mudo", "som", "pc", "ambiente"
+    "n", "f", "s", "t", "oi", "mudo", "som", "pc", "ambiente", "voz"
   };
   bool permitido = false;
   if (comando.length() <= 31) {
@@ -1213,11 +1237,47 @@ void responderComandoHTTP() {
     servidor.send(400, "application/json", "{\"message\":\"Comando nao permitido no painel.\"}");
     return;
   }
-  const bool ok = executarComando(comando);
+  bool ok;
+  if (comando == "voz") {  // microfone pelo painel: mesmo fluxo do BOOT
+    ok = iniciarMicrofone(false);
+    if (ok) ultimaResposta = "Ouvindo: fale agora.";
+  } else {
+    ok = executarComando(comando);
+  }
   char json[256];
   // ultimaResposta e sempre um literal nosso, nunca texto enviado pelo cliente.
   snprintf(json, sizeof(json), "{\"message\":\"%s\"}", ultimaResposta);
   servidor.send(ok ? 200 : 409, "application/json", json);
+}
+
+// Texto digitado no painel: vai ao agente do PC pela serial (hora, Pomodoro, Gmail, apps, Claude...).
+void responderTextoHTTP() {
+  cabecalhosHTTP();
+  if (!autorizarHTTP()) return;
+  if (!agenteVozVisto || millis() - ultimoAgenteVoz > 10000) {
+    servidor.send(409, "application/json", "{\"message\":\"Agente do PC nao esta conectado.\"}");
+    return;
+  }
+  if (capturandoMic || aguardandoVoz) {
+    servidor.send(409, "application/json", "{\"message\":\"O Buddy esta ocupado. Tente de novo.\"}");
+    return;
+  }
+  String texto = servidor.arg("texto");
+  texto.trim();
+  String limpo;
+  for (size_t i = 0; i < texto.length() && limpo.length() < 100; i++) {
+    const unsigned char c = static_cast<unsigned char>(texto[i]);
+    if (c >= 32 && c != 127) limpo += static_cast<char>(c);  // mantem UTF-8 (acentos); tira quebras e controles
+  }
+  if (limpo.length() == 0) {
+    servidor.send(400, "application/json", "{\"message\":\"Digite algo para o Buddy.\"}");
+    return;
+  }
+  marcarInteracao(millis());
+  aguardandoVoz = true; inicioEsperaVoz = millis();  // o agente responde com vozcmd/vozresp, como na voz
+  telaSuja = true;
+  Serial.print("@TEXTO "); Serial.println(limpo);
+  servidor.send(202, "application/json", "{\"message\":\"Enviado ao agente do PC.\"}");
 }
 
 void receberPC() {
@@ -1249,6 +1309,7 @@ void configurarRotas() {
   servidor.on("/api/status", HTTP_GET, responderStatusHTTP);
   servidor.on("/api/pc", HTTP_POST, receberPC);
   servidor.on("/api/command", HTTP_POST, responderComandoHTTP);
+  servidor.on("/api/texto", HTTP_POST, responderTextoHTTP);
   servidor.onNotFound([]() {
     cabecalhosHTTP();
     servidor.send(404, "application/json", "{\"message\":\"Rota ou metodo nao disponivel.\"}");
@@ -1547,6 +1608,7 @@ void loop() {
   atualizarConfuso(agora);
   if (estadoAtual != ESTADO_SONO && agora - ultimaInteracao >= TEMPO_SONO_MS) {
     trocarEstado(ESTADO_SONO); telaSuja = true;
+    iniciarFala(FALA_SONO, sizeof(FALA_SONO) / sizeof(FALA_SONO[0])); // dormir automatico tambem faz som
   }
   atualizarDHT(agora);
   if (mostrandoAmbiente && agora - inicioAmbiente >= 8000) { mostrandoAmbiente = false; telaSuja = true; }

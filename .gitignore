@@ -1,0 +1,4 @@
+# Credenciais e tokens: nunca versionar
+Agente_PC/credenciais_gmail.json
+Agente_PC/token_gmail.json
+Agente_PC/.env

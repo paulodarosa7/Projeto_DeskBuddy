@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import queue
+import sys
+import threading
 from pathlib import Path
 import time
 import serial
@@ -11,6 +14,7 @@ import subprocess
 
 from voz import BAUD, Captura, chamada, frase_hora, interpretar, interpretar_app, transcrever
 from claude_resposta import ErroResposta, perguntar, sanitizar_resposta
+from gmail_resumo import resumo_emails
 from fala_local import ErroFala, enviar_fala, sintetizar
 import os
 
@@ -57,6 +61,10 @@ def processar_texto(texto):
     if hora:
         return None, hora
     cmd = interpretar(texto)
+    if cmd == "pc":
+        return None, resumo_pc()
+    if cmd == "email":
+        return None, resumo_emails()
     if cmd is not None or not texto:
         return cmd, None
     print("Perguntando ao Claude...")
@@ -68,6 +76,21 @@ def processar_texto(texto):
 
 
 prazo_ambiente = 0.0  # ate quando esperar a leitura do DHT (linha @AMBIENTE)
+ultima_coleta = {}  # ultimas metricas do PC enviadas ao aparelho (cpu, ram, temp)
+
+
+def resumo_pc():
+    """Frase falada com CPU, memoria e temperatura do PC (a ultima amostra enviada, se houver)."""
+    try:
+        d = ultima_coleta or coletar()
+        partes = [f"Processador em {int(d['cpu']) / 10:.0f} por cento",
+                  f"memoria em {int(d['ram']) / 10:.0f} por cento"]
+        if "temp_dc" in d:
+            partes.append(f"temperatura de {int(d['temp_dc']) / 10:.0f} graus")
+        return ", ".join(partes) + "."
+    except Exception as exc:
+        print("Erro ao ler o PC:", exc)
+        return "Nao consegui ler o computador."
 
 
 def falar(s, texto):
@@ -88,16 +111,28 @@ def responder(s, cmd, resposta):
         prazo_ambiente = time.monotonic() + 4
     elif cmd:
         enviar(s, "vozcmd " + cmd)
+        continuar_conversa(s, 0.3)
     elif resposta:
         enviar(s, "vozresp " + sanitizar_resposta(resposta))
         falar(s, resposta)
-        if resposta.rstrip().endswith("?"):
-            # Pergunta de volta: abre a captura direto, sem precisar chamar "Zé" de novo.
-            time.sleep(0.6)  # deixa a fala terminar no aparelho
-            print("Esperando sua resposta...")
-            enviar(s, "voz")
+        continuar_conversa(s, 1.2)  # 1,2 s: deixa a fala terminar no aparelho antes de reabrir o microfone
     else:
         enviar(s, "vozcmd erro")
+
+
+def continuar_conversa(s, pausa):
+    """Reabre o microfone depois de uma resposta, para continuar a conversa sem BOOT."""
+    time.sleep(pausa)
+    print("Ouvindo de novo (fique em silencio para encerrar)...")
+    enviar(s, "voz")
+
+
+def _ler_teclado(fila):
+    """Thread: coloca na fila cada linha digitada no terminal."""
+    for linha in sys.stdin:
+        texto = linha.strip()
+        if texto:
+            fila.put(texto)
 
 
 def main():
@@ -117,6 +152,9 @@ def main():
     # Leitura em bytes com enquadramento por newline; nao descartar audio da UART.
     pendente = bytearray()
     descartar_linha = False
+    # Perguntas digitadas no terminal: uma thread le o teclado, e o loop principal processa (serial so na thread principal).
+    digitadas = queue.Queue()
+    threading.Thread(target=_ler_teclado, args=(digitadas,), daemon=True).start()
     with serial.Serial(porta, BAUD, timeout=0.05, write_timeout=2) as s:
         time.sleep(2)
         coletar()
@@ -131,8 +169,23 @@ def main():
             print("Audio processado em memoria e nao gravado. O TEXTO reconhecido e enviado ao Claude (Anthropic) para resposta, exceto comandos locais do aparelho.")
             if os.environ.get("DESKBUDDY_BACKEND", "cli").lower() == "api" and not os.environ.get("ANTHROPIC_API_KEY"):
                 print("AVISO: DESKBUDDY_BACKEND=api sem ANTHROPIC_API_KEY; perguntas livres vao falhar.")
+        print("Ou digite uma pergunta aqui e tecle Enter (sai na tela e na voz do Buddy).")
         print("Ctrl+C para sair.")
         while True:
+            # Texto digitado: mesmo caminho da voz (comandos locais, hora, apps ou Claude).
+            while True:
+                try:
+                    texto_digitado = digitadas.get_nowait()
+                except queue.Empty:
+                    break
+                print("Voce digitou:", texto_digitado)
+                try:
+                    cmd, resposta = processar_texto(texto_digitado)
+                except Exception as exc:
+                    print("Erro ao processar:", exc)
+                    cmd, resposta = None, None
+                responder(s, cmd, resposta)
+                proximo_heartbeat = 0.0
             dados = s.read(min(s.in_waiting or 1, 8192))
             for b in dados:
                 if b != 10:
@@ -190,6 +243,7 @@ def main():
                     pcm = captura.finalizar(linha)
                     cmd = None
                     resposta = None
+                    texto = ""
                     if pcm is not None and modelo is not None:
                         try:
                             print("Processando...")
@@ -201,7 +255,11 @@ def main():
                                 print(resposta)
                             else:
                                 cmd = interpretar(texto)
-                                if cmd is None and texto:
+                                if cmd == "pc":
+                                    cmd, resposta = None, resumo_pc()
+                                elif cmd == "email":
+                                    cmd, resposta = None, resumo_emails()
+                                elif cmd is None and texto:
                                     print("Perguntando ao Claude...")
                                     resposta = perguntar(texto)
                         except ErroResposta as exc:
@@ -210,14 +268,32 @@ def main():
                             print("Erro no reconhecimento:", exc)
                     else:
                         print("Captura incompleta ou modelo indisponivel.")
-                    responder(s, cmd, resposta)
+                    if not texto and cmd is None and resposta is None:
+                        # Silencio: encerra a conversa sem reabrir o microfone e sem cara de erro.
+                        enviar(s, "vozfim")
+                        print("Silencio: conversa encerrada. Use BOOT ou digite para voltar.")
+                    else:
+                        responder(s, cmd, resposta)
                     proximo_heartbeat = 0.0
+                elif linha.startswith(b"@TEXTO "):
+                    # Texto digitado no painel web do aparelho: mesmo caminho do teclado e da voz.
+                    texto_painel = linha[7:].decode("utf-8", errors="replace").strip()
+                    if texto_painel:
+                        print("Painel:", texto_painel)
+                        try:
+                            cmd, resposta = processar_texto(texto_painel)
+                        except Exception as exc:
+                            print("Erro ao processar:", exc)
+                            cmd, resposta = None, None
+                        responder(s, cmd, resposta)
+                        proximo_heartbeat = 0.0
                 elif linha.startswith(b"@AMBIENTE "):
                     prazo_ambiente = 0.0
                     partes = linha.decode("ascii", errors="replace").split()
                     try:
                         t, h = float(partes[1]), float(partes[2])
                         falar(s, f"Temperatura de {t:.1f} graus e umidade de {h:.0f} por cento.".replace(".", ","))
+                        continuar_conversa(s, 1.2)
                     except (IndexError, ValueError):
                         falar(s, "Nao consegui ler o sensor.")
                 elif linha == b"@VOICE_ABORT":
@@ -243,6 +319,8 @@ def main():
                 if agora >= proxima_metrica:
                     try:
                         d = coletar()
+                        ultima_coleta.clear()
+                        ultima_coleta.update(d)
                         campos = [d[k] for k in ("cpu", "ram", "used_mib", "total_mib")]
                         if "temp_dc" in d:
                             campos.append(d["temp_dc"])
