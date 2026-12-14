@@ -768,6 +768,7 @@ void capturarBlocoMic() {
     // INMP441: amostra de 24 bits alinhada no topo do slot de 32 bits.
     int32_t valor = bufferI2S[2 * i] >> GANHO_MIC_SHIFT;
     // Filtro passa-alta (remove o deslocamento de DC que anda do microfone): y = x - x[n-1] + 0,996*y[n-1]
+    // DESLOCAMENTO CONSTANTE
     const int32_t saidaDc = (valor - dcEntradaAnt) + ((dcSaidaAnt * 255) >> 8);
     dcEntradaAnt = valor; dcSaidaAnt = saidaDc;
     valor = saidaDc;
