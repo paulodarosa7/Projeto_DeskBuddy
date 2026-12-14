@@ -2,3 +2,7 @@
 Agente_PC/credenciais_gmail.json
 Agente_PC/token_gmail.json
 Agente_PC/.env
+
+# Ambiente local e cache: nao versionar
+.venv/
+__pycache__/
